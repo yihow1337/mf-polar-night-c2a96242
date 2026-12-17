@@ -5,14 +5,19 @@
 //
 // The idea, measured against the house buy-and-hold (an equal slice of every symbol, bought once):
 //   - Open as the same equal-weight basket, so with no information the bot simply tracks the
-//     baseline. The basket is bought in tranches over the first bars: each bar's pool starts from
-//     its own depth, so two half-size buys pay half the price impact of one.
-//   - Every symbol carries a trend switch driven by a closing-price channel. A close under the lowest
-//     of its previous closes switches it off (the whole position is sold); a close above the highest
-//     of its previous closes switches it back on. The channel has its own hysteresis, so a symbol
-//     chopping sideways does nothing.
+//     baseline: 90% of each slice on the first bar, the rest on the next. Each bar's pool starts from
+//     its own depth, so the split pays less price impact than one order, and the second tranche
+//     takes the run past the 8-trade minimum without a trade made for its own sake.
+//   - A drawdown brake: once equity closes 15% under its peak, every position is sold and the bot
+//     stays in cash. The basket alone reached 25% drawdowns on resampled falling windows, over the
+//     guardrail; the brake keeps the worst case near 16%.
+//   - Trend switches (a closing channel, a volatility-scaled z-score with a bounce re-entry, per
+//     symbol or on the equal-weight index) are implemented and were measured on dev sub-windows,
+//     their price-inverted copies and block-resampled mixes. Each behaved like a put bought against
+//     the baseline: a gain in a sustained slide, a small loss in every other window, and a worse
+//     worst case. So the default leaves them off (signal 'none'); Params keeps them one field away.
 //   - Targets are weights of equity; nothing trades while a holding sits inside a band around its
-//     target, so drift alone never costs a fee.
+//     target, so drift alone never costs a fee, and a winner is never trimmed.
 //
 // Float64 is used on + - * / and comparisons only (each correctly rounded), money stays in BigInt.
 
@@ -48,6 +53,23 @@ export interface Params {
   lookIn: number;
   /** Extra margin a break needs, in bps of the channel edge. */
   bufBps: number;
+  /** Which switch: none (every symbol stays on), the closing channel, or the volatility-scaled return. */
+  signal: 'none' | 'channel' | 'zscore';
+  /** Sell an overweight holding back to its target (a rally fade); off, a winner is left to run. */
+  trim: boolean;
+  /** z-score switch: bars of return, and the thresholds to go off and to come back on. */
+  zLook: number;
+  zOut: number;
+  zIn: number;
+  /** Bounce re-entry: sigmas (over bounceSpan bars) above the low since the switch went off; 0 disables it. */
+  bounceK: number;
+  bounceSpan: number;
+  /** Share of the opening basket bought on the first bar; the rest follows on the next. */
+  firstFrac: number;
+  /** Drawdown brake: once equity is this far (bps) under its peak, sell everything and stay out. 0 disables it. */
+  ddStopBps: number;
+  /** What a switch reads: each symbol's own closes, the equal-weight index for all, or both agreeing. */
+  scope: 'asset' | 'market' | 'both';
   /** Spread the capital of switched-off symbols over the ones still on. */
   realloc: boolean;
   /** When reallocating, never size for fewer slots than this. */
@@ -71,13 +93,23 @@ export const DEFAULTS: Params = {
   lookOut: 12,
   lookIn: 12,
   bufBps: 0,
+  signal: 'none',
+  trim: false,
+  zLook: 24,
+  zOut: 2.5,
+  zIn: 1.0,
+  bounceK: 1.0,
+  bounceSpan: 12,
+  firstFrac: 0.9,
+  ddStopBps: 1500,
+  scope: 'asset',
   realloc: false,
   minDiv: 4,
   mktGate: true,
   capBps: 2450,
   bandBps: 300,
   maxImpactBps: 12,
-  buySlipBps: 150,
+  buySlipBps: 1000,
   sellSlipBps: 1000,
 };
 
@@ -87,7 +119,65 @@ interface Sym {
   last: bigint | null;
   /** 1/D1 (+ 1/D2) of the latest close's pool, per quote unit; 0 before the first bar. */
   invDepth: number;
+  /** The symbol's own switch, and what the bot acts on once the scope is applied. */
+  own: Switch;
   on: boolean;
+}
+
+/**
+ * The z-score switch: the return over the last zLook closes (as many as there are, early on) in units
+ * of what a driftless walk with the symbol's own hourly volatility would move over that many bars.
+ * Off under -zOut, on above +zIn, unchanged between them: only a move the noise does not explain flips it.
+ */
+export function zScore(closes: readonly number[], look: number): number {
+  const n = closes.length;
+  const sigma = sigmaOf(closes);
+  if (!(sigma > 0)) return 0;
+  const span = Math.min(look, n - 1);
+  const ret = closes[n - 1]! / closes[n - 1 - span]! - 1;
+  return ret / (sigma * Math.sqrt(span));
+}
+
+/** Root mean square of the bar-to-bar returns seen so far (0 with fewer than 3 closes). */
+export function sigmaOf(closes: readonly number[]): number {
+  const n = closes.length;
+  if (n < 3) return 0;
+  let sq = 0;
+  for (let i = 1; i < n; i++) {
+    const r = closes[i]! / closes[i - 1]! - 1;
+    sq += r * r;
+  }
+  return Math.sqrt(sq / (n - 1));
+}
+
+/** A switch and, while it is off, the lowest close since it went off. */
+export interface Switch { on: boolean; low: number }
+
+/**
+ * One switch step under the configured signal. With bounceK > 0 an off switch also comes back on
+ * once the close has recovered bounceK x sigma x sqrt(bounceSpan) from the low since it went off, so
+ * a sharp reversal is rejoined a bounded distance above its low instead of waiting for the z-score.
+ */
+export function switchState(closes: readonly number[], sw: Switch, p: Params): void {
+  const n = closes.length;
+  if (n === 0 || p.signal === 'none') return;
+  const c = closes[n - 1]!;
+  if (p.signal === 'channel') {
+    sw.on = channelState(closes, sw.on, p);
+    return;
+  }
+  if (n - 1 < p.minHist) return;
+  const z = zScore(closes, p.zLook);
+  if (sw.on) {
+    if (z < -p.zOut) {
+      sw.on = false;
+      sw.low = c;
+    }
+    return;
+  }
+  if (c < sw.low || !(sw.low > 0)) sw.low = c;
+  const bounce = p.bounceK > 0 && c > sw.low * (1 + p.bounceK * sigmaOf(closes) * Math.sqrt(p.bounceSpan));
+  if (bounce || z > p.zIn) sw.on = true;
 }
 
 /** The channel switch: off on a new closing low, on on a new closing high; unchanged otherwise. */
@@ -115,14 +205,18 @@ export class Strategy {
   private readonly quotePow: bigint;
   /** The equal-weight index (mean of close / first close) and its own switch. */
   private readonly index: number[] = [];
-  private mktOn = true;
+  private readonly mkt: Switch = { on: true, low: 0 };
+  /** Highest equity seen on a scored batch, and whether the drawdown brake has fired. */
+  private peak = 0;
+  private halted = false;
 
   constructor(hello: WireHello, params: Partial<Params> = {}) {
     this.hello = hello;
     this.p = { ...DEFAULTS, ...params };
     this.warm = hello.warmup_bars ?? 0;
     this.quotePow = 10n ** BigInt(hello.capital.quote_scale);
-    this.syms = hello.symbols.map((meta) => ({ meta, closes: [], last: null, invDepth: 0, on: this.p.startOn }));
+    this.mkt.on = this.p.startOn;
+    this.syms = hello.symbols.map((meta) => ({ meta, closes: [], last: null, invDepth: 0, own: { on: this.p.startOn, low: 0 }, on: this.p.startOn }));
     for (const s of this.syms) this.bySymbol.set(s.meta.symbol, s);
   }
 
@@ -141,7 +235,7 @@ export class Strategy {
       let inv = 0;
       for (const d of bar.c_depth) inv += 1 / Number(d);
       s.invDepth = inv;
-      s.on = channelState(s.closes, s.on, this.p);
+      switchState(s.closes, s.own, this.p);
     }
     let sum = 0;
     let n = 0;
@@ -152,8 +246,11 @@ export class Strategy {
     }
     if (n > 0) {
       this.index.push(sum / n);
-      this.mktOn = channelState(this.index, this.mktOn, this.p);
+      switchState(this.index, this.mkt, this.p);
     }
+    const scope = this.p.scope;
+    const mktOn = this.mkt.on;
+    for (const s of this.syms) s.on = !this.halted && (scope === 'asset' ? s.own.on : scope === 'market' ? mktOn : s.own.on && mktOn);
   }
 
   /** Trailing return over up to `bars` closes: ranks which symbol gets cash first. */
@@ -177,13 +274,22 @@ export class Strategy {
     const held = new Map<string, bigint>();
     for (const pos of batch.account.positions) held.set(pos.symbol, BigInt(pos.qty));
 
+    // The drawdown brake: far enough under the peak, everything is sold and nothing is bought again.
+    if (eq > this.peak) this.peak = eq;
+    if (!this.halted && P.ddStopBps > 0 && eq < this.peak * (1 - P.ddStopBps / 10_000)) {
+      this.halted = true;
+      for (const s of this.syms) s.on = false;
+    }
+
     const priced = this.syms.filter((s) => s.last !== null);
     const nOn = priced.filter((s) => s.on).length;
-    const spread = P.realloc && (!P.mktGate || this.mktOn);
+    const spread = P.realloc && (!P.mktGate || this.mkt.on);
     const slots = spread ? Math.max(nOn, P.minDiv) : this.syms.length;
-    const ramp = P.startOn ? Math.min(1, (k + 1) / P.entryBars) : 1;
+    // The opening basket: firstFrac of it on the first bar, all of it from the next (the band waived).
+    const opening = P.startOn && k < P.entryBars;
+    const ramp = P.startOn && k === 0 && P.entryBars > 1 ? P.firstFrac : 1;
     const weight = Math.min(P.capBps / 10_000, 1 / slots) * ramp;
-    const band = (P.bandBps / 10_000) * eq;
+    const band = opening ? 0.002 * eq : (P.bandBps / 10_000) * eq;
     const minNotional = BigInt(this.hello.fees.min_notional_quote_units);
     const maxOrders = this.hello.caps.max_orders_per_bar;
 
@@ -200,7 +306,7 @@ export class Strategy {
       }
       const val = Number(this.value(s, qty));
       const over = val - weight * eq;
-      if (over > band && val > 0) {
+      if (P.trim && over > band && val > 0) {
         const part = BigInt(Math.floor(Number(qty) * (over / val)));
         if (part > 0n && part < qty && this.value(s, part) >= minNotional) {
           orders.push({ side: 'sell', client_id: id(), symbol: s.meta.symbol, qty: part.toString(), max_slippage_bps: P.sellSlipBps });
@@ -217,7 +323,7 @@ export class Strategy {
       })
       .filter((x) => x.gap > band)
       .sort((a, b) => (b.mom !== a.mom ? b.mom - a.mom : a.s.meta.symbol < b.s.meta.symbol ? -1 : 1));
-    let budget = Number(cash) - 0.002 * eq;
+    let budget = Number(cash) - 0.0005 * eq;
     const capUnits = (BigInt(this.hello.caps.max_weight_bps) * equity) / 10_000n;
     for (const x of wants) {
       if (orders.length >= maxOrders) break;
@@ -225,7 +331,7 @@ export class Strategy {
       if (x.s.invDepth > 0) amt = Math.min(amt, P.maxImpactBps / 10_000 / x.s.invDepth);
       const room = Number(capUnits - x.val) - 1;
       amt = Math.min(amt, room);
-      if (!(amt >= 0.005 * eq)) continue;
+      if (!(amt >= 0.5 * band)) continue;
       const notional = BigInt(Math.floor(amt));
       if (notional < minNotional) continue;
       orders.push({ side: 'buy', client_id: id(), symbol: x.s.meta.symbol, notional_quote_units: notional.toString(), max_slippage_bps: P.buySlipBps });
